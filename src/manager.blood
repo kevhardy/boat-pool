@@ -65,17 +65,17 @@ pub fn check_time(limits: std.json.Value, seconds: u64) fails { Fault } {
     }
 }
 
-priv fn check_limits(count: u64, config: Config) needs { std.sys.Process } fails { Fault } {
-    let list = boat(["list", "--label", "pool=${config.pool}"], 120)?
+priv fn check_limits(count: u64, backend: str, config: Config) needs { std.sys.Process } fails { Fault } {
+    let list = boat(backend, ["list", "--label", "pool=${config.pool}"], 120)?
     let .Some(boxes) = list.get_view("sandboxes") else { fail Fault { message: "boat list returned no sandboxes" } }
     let total = count
     for i in 0..boxes.len() {
         if boxes.at_view(i) is .Some(box) { if !is_stopped(text_at(box, "state") ?? "") { total += 1 } }
     }
     if total > MAX_WORKERS { fail Fault { message: "a pool can have at most $MAX_WORKERS running workers" } }
-    let limits = boat(["limits", "--all"], 120)?
+    let limits = boat(backend, ["limits", "--all"], 120)?
     if !true_at(limits, "canStart") {
-        fail Fault { message: "Boat does not allow new sandboxes now (canStart is not true)" }
+        fail Fault { message: "$backend does not allow new sandboxes now (canStart is not true)" }
     }
     let wanted = count.to_f64()
     check_time(limits, total * TTL)?
@@ -108,7 +108,7 @@ pub fn owned(job: Job, config: Config) -> str needs { std.sys.Process } fails { 
 /// Like `owned`, and also returns when Boat stops the sandbox by itself, or "".
 pub fn owned_until(job: Job, config: Config) -> (str, str) needs { std.sys.Process } fails { Fault } {
     let id = need(job.sandbox, "sandbox")?
-    let info = boat(["info", id.clone()], 120)?
+    let info = boat(job.backend, ["info", id.clone()], 120)?
     let ours = false
     let state = "unknown"
     let until = ""
@@ -151,8 +151,8 @@ priv fn wake(mut job: Job, config: Config) needs { Machine } fails { Fault } {
     {
         let guard = pool_lock()?
         defer std.sys.Fs.close_quiet(move guard)
-        check_limits(1, config)?
-        boat(["resume", need(job.sandbox, "sandbox")?, "--ttl", "$TTL", "--no-wait"], 300)?
+        check_limits(1, job.backend, config)?
+        boat(job.backend, ["resume", need(job.sandbox, "sandbox")?, "--ttl", "$TTL", "--no-wait"], 300)?
     }
     while is_stopped(owned(job, config)?) {
         if std.sys.Clock.now() > limit { fail Fault { message: "the sandbox did not resume" } }
@@ -172,7 +172,7 @@ priv fn is_sandbox_id(id: str) -> bool { is_name(id, "_-") }
 /// Finds the fork of a job whose ID was lost, by its unique labels.
 priv fn find_sandbox(mut job: Job, config: Config) -> bool
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } fails { Fault } {
-    let found = boat(["list", "--label", "pool=${config.pool}", "--label", "job=${job.job}"], 120) catch {
+    let found = boat(job.backend, ["list", "--label", "pool=${config.pool}", "--label", "job=${job.job}"], 120) catch {
         // Only a missing sandbox may count as gone, not a failed search.
         Fault { message, .. } => fail Fault { message },
     }
@@ -191,7 +191,7 @@ priv fn find_sandbox(mut job: Job, config: Config) -> bool
 
 priv fn tunnel_args(job: Job) -> Vec<str> {
     let port = job.port ?? 0
-    ["boat", "--json", "--no-update", "forward", job.sandbox.clone() ?? "", "--bind", "127.0.0.1",
+    [job.backend.clone(), "--json", "--no-update", "forward", job.sandbox.clone() ?? "", "--bind", "127.0.0.1",
         "--local", "$port", "--remote", "$REMOTE_PORT"]
 }
 
@@ -287,7 +287,7 @@ priv fn open_tunnel(mut job: Job) needs { Machine } fails { Fault } {
         reset_sigpipe: true,
         detached: true,
     }
-    let child = std.sys.spawn_io(cmd, options) catch { _ => fail Fault { message: "cannot run boat forward" } }
+    let child = std.sys.spawn_io(cmd, options) catch { _ => fail Fault { message: "cannot run ${job.backend} forward" } }
     job.tunnel_pid = .Some(child.pid().to_u64())
     match std.sys.IoChild.detach(move child) {
         .Ok(_) => {},
@@ -390,7 +390,7 @@ priv fn link(mut job: Job, access: str) needs { Machine } fails { Fault } {
     job.environment = .None
     job.save()?
     let sandbox = need(job.sandbox, "sandbox")?
-    let credential = match remote(sandbox, "~/.local/bin/t3 auth pairing create --ttl 2m --json", 60)? {
+    let credential = match remote(job.backend, sandbox, "~/.local/bin/t3 auth pairing create --ttl 2m --json", 60)? {
         .Ok(stdout) => text_at(parse(stdout, "t3 auth pairing create")?, "credential") ?? "",
         .Err(_) => "",
     }
@@ -431,7 +431,7 @@ priv fn unlink(mut job: Job) needs { Machine } fails { Fault } {
 
 priv fn server(job: Job) -> str needs { std.sys.Process } fails { Fault } {
     let params = ProbeParams { job: job.job.clone(), path: need(job.checkout, "checkout")?, port: REMOTE_PORT, environment: job.environment.clone() }
-    let result = worker(need(job.sandbox, "sandbox")?, "probe", std.json.encode(params), 60)?
+    let result = worker(job.backend, need(job.sandbox, "sandbox")?, "probe", std.json.encode(params), 60)?
     text_at(result, "server") ?? "unknown"
 }
 
@@ -450,7 +450,7 @@ priv fn connect(mut job: Job, config: Config) needs { Machine } fails { Fault } 
             params.origin = .Some("https://github.com/${job.repo}.git")
             params.sha = .Some(job.sha.clone())
         }
-        let made = worker(sandbox, "checkout", std.json.encode(params), 600)?
+        let made = worker(job.backend, sandbox, "checkout", std.json.encode(params), 600)?
         job.checkout = text_at(made, "checkout")
         job.base = text_at(made, "base")
         job.remote_state = text_at(made, "state")
@@ -468,7 +468,7 @@ priv fn connect(mut job: Job, config: Config) needs { Machine } fails { Fault } 
         let path = quote(need(job.checkout, "checkout")?)
         let home = need(job.remote_state, "remote state")?
         let pid_file = quote("$home/t3.pid")
-        boat(["exec", "--detach", sandbox.clone(),
+        boat(job.backend, ["exec", "--detach", sandbox.clone(),
             "cd $path && echo $$$$ > $pid_file && exec ~/.local/bin/t3 --host 127.0.0.1 --port $REMOTE_PORT --no-browser --auto-bootstrap-project-from-cwd"], 120)?
     }
     let limit = deadline(SERVER_SECONDS)
@@ -524,8 +524,8 @@ priv fn check_target(repo: str, sha: str, providers: Vec<str>) fails { Fault } {
 }
 
 /// Agents on a worker can read everything that its Boat environment passes on.
-priv fn check_environment(name: str) needs { std.sys.Process } fails { Fault } {
-    let reply = boat(["env", "list"], 120)?
+priv fn check_environment(name: str, backend: str) needs { std.sys.Process } fails { Fault } {
+    let reply = boat(backend, ["env", "list"], 120)?
     let .Some(list) = reply.get_view("environments") else { fail Fault { message: "boat env list returned no environments" } }
     for i in 0..list.len() {
         let .Some(entry) = list.at_view(i) else { break }
@@ -556,7 +556,7 @@ priv fn environment_for(repo: str, config: Config) -> str {
 
 priv fn fork_job(mut job: Job, config: Config)
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } fails { Fault } {
-    let reply = boat(["fork", config.template.clone(), "--environment", environment_for(job.repo, config), "--ttl", "$TTL",
+    let reply = boat(job.backend, ["fork", config.template.clone(), "--environment", environment_for(job.repo, config), "--ttl", "$TTL",
         "--no-monitoring", "--label", "pool=${config.pool}", "--label", "job=${job.job}"], 300)?
     let id = text_at(reply, "id") ?? ""
     if !is_sandbox_id(id) { fail Fault { message: "boat fork did not return a sandbox ID" } }
@@ -568,7 +568,7 @@ priv fn fork_job(mut job: Job, config: Config)
 pub fn start(repo: str, sha: str, providers: Vec<str>) -> Started needs { Machine } fails { Fault } {
     check_target(repo, sha, providers)?
     let config = load_config()?
-    check_environment(environment_for(repo, config))?
+    check_environment(environment_for(repo, config), config.backend)?
     if config.tailscale is .Some(path) { check_tailnet(path)? }
     let forks = fork_all(repo, sha, providers, config)?
     // One process per worker connects them at the same time, each under the lock of its job.
@@ -616,7 +616,7 @@ priv fn fork_all(repo: str, sha: str, providers: Vec<str>, config: Config) -> Fo
     let jobs: Vec<Job> = []
     let batch_error: Option<str> = .None
     for i in 0..providers.len() {
-        let limited: Result<(), Fault> = try check_limits(providers.len() - i, config)
+        let limited: Result<(), Fault> = try check_limits(providers.len() - i, config.backend, config)
         if limited is .Err(problem) {
             if jobs.is_empty() { fail Fault { message: problem.message.clone() } }
             batch_error = .Some(problem.message.clone())
@@ -625,7 +625,7 @@ priv fn fork_all(repo: str, sha: str, providers: Vec<str>, config: Config) -> Fo
         let id = hex_id(8)?
         let now = now_text()
         let job = Job {
-            job: "job-$id", pool: config.pool.clone(), provider: providers[i].clone(), repo: repo.clone(),
+            job: "job-$id", backend: config.backend.clone(), pool: config.pool.clone(), provider: providers[i].clone(), repo: repo.clone(),
             sha: sha.clone(), created: now.clone(), phase: "forking", error: .None, sandbox: .None, checkout: .None,
             base: .None, remote_state: .None, port: .None, tunnel_pid: .None, environment: .None, patch: .None,
             patch_sha256: .None, patch_size: .None, collected: .None, sandbox_state: .None, tunnel: .None,
@@ -694,7 +694,7 @@ priv fn make_patch(job: Job) -> PatchInfo needs { std.sys.Process } fails { Faul
     let params = PatchParams {
         job: job.job.clone(), path: need(job.checkout, "checkout")?, base: need(job.base, "base commit")?,
     }
-    let result = worker(need(job.sandbox, "sandbox")?, "patch", std.json.encode(params), 600)?
+    let result = worker(job.backend, need(job.sandbox, "sandbox")?, "patch", std.json.encode(params), 600)?
     let sha256 = text_at(result, "sha256") ?? ""
     let .Some(size) = count_at(result, "size") else { fail Fault { message: "worker returned no patch size" } }
     if sha256.len() != 64 || !std.enc.is_lower_hex(sha256) {
@@ -727,7 +727,7 @@ pub fn store_patch(mut job: Job) needs { Machine } fails { Fault } {
     let data = std.bytes.Bytes.new()
     while data.len() < info.size {
         let params = ReadParams { job: job.job.clone(), offset: data.len(), length: CHUNK }
-        let reply = worker(sandbox, "read", std.json.encode(params), 120)?
+        let reply = worker(job.backend, sandbox, "read", std.json.encode(params), 120)?
         let chunk = std.enc.base64_decode_vec(text_at(reply, "data") ?? "", .Standard) catch {
             _ => fail Fault { message: "worker returned invalid patch data" },
         }
@@ -752,7 +752,7 @@ pub fn store_patch(mut job: Job) needs { Machine } fails { Fault } {
 pub enum Activity { Busy(str), Recent, Idle }
 
 pub fn activity(job: Job) -> Activity needs { std.sys.Process } fails { Fault } {
-    let result = worker(need(job.sandbox, "sandbox")?, "activity", std.json.encode(JobParams { job: job.job.clone() }), 60)?
+    let result = worker(job.backend, need(job.sandbox, "sandbox")?, "activity", std.json.encode(JobParams { job: job.job.clone() }), 60)?
     let (.Some(active), .Some(processes)) = (count_at(result, "active"), result.get_view("processes")) else {
         fail Fault { message: "worker returned no activity" }
     }
@@ -832,8 +832,8 @@ pub fn close(name: str) -> Closed needs { Machine } fails { Fault } {
             },
         }
         // An ephemeral node also disappears by itself, only later.
-        if job.tailscale { worker(need(job.sandbox, "sandbox")?, "tailscale_logout", "{}", 60) ?? .Null }
-        boat(["delete", "--yes", need(job.sandbox, "sandbox")?], 300)?
+        if job.tailscale { worker(job.backend, need(job.sandbox, "sandbox")?, "tailscale_logout", "{}", 60) ?? .Null }
+        boat(job.backend, ["delete", "--yes", need(job.sandbox, "sandbox")?], 300)?
     }
     job.phase = "closed"
     job.error = .None

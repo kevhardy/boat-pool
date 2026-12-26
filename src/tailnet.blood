@@ -89,13 +89,13 @@ pub fn check_tailnet(path: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process
 pub fn join_tailnet(job: Job, sandbox: str, path: str) -> Node needs { Machine } fails { Fault } {
     let net = settings(path)?
     check_local(net)?
-    let installed = worker(sandbox, "tailscale_install", "{}", 180)?
+    let installed = worker(job.backend, sandbox, "tailscale_install", "{}", 180)?
     if !true_at(installed, "running") {
-        boat(["exec", "--detach", sandbox.clone(),
+        boat(job.backend, ["exec", "--detach", sandbox.clone(),
             "umask 077; cd ~/.local/boat-ts && exec ./tailscaled --tun=userspace-networking --state=mem: --socket=$$HOME/.local/boat-ts/tailscaled.sock > daemon.log 2>&1"], 120)?
     }
     let name = "boat-${job.job}"
-    if !true_at(worker(sandbox, "tailscale_signed_in", "{}", 60)?, "signed_in") {
+    if !true_at(worker(job.backend, sandbox, "tailscale_signed_in", "{}", 60)?, "signed_in") {
         // Only this one-time key reaches the worker, as a file that is removed after use.
         let suffix = hex_id(8)?
         let dir = job_dir(job.job)?
@@ -103,12 +103,12 @@ pub fn join_tailnet(job: Job, sandbox: str, path: str) -> Node needs { Machine }
         let distant = "/tmp/boat-pool-key-$suffix"
         write_private(local, auth_key(net)?)?
         defer std.sys.Fs.remove(local) ?? ()
-        boat(["files", "put", sandbox.clone(), local.clone(), distant.clone()], 120)?
-        worker(sandbox, "tailscale_up", std.json.encode(UpParams { key: distant, hostname: name.clone() }), 90)?
+        boat(job.backend, ["files", "put", sandbox.clone(), local.clone(), distant.clone()], 120)?
+        worker(job.backend, sandbox, "tailscale_up", std.json.encode(UpParams { key: distant, hostname: name.clone() }), 90)?
     }
-    let node = worker(sandbox, "tailscale_serve", std.json.encode(ServeParams { port: REMOTE_PORT }), 60)?
+    let node = worker(job.backend, sandbox, "tailscale_serve", std.json.encode(ServeParams { port: REMOTE_PORT }), 60)?
     if text_at(node, "tailnet") != .Some(net.tailnet.clone()) {
-        worker(sandbox, "tailscale_logout", "{}", 60)?
+        worker(job.backend, sandbox, "tailscale_logout", "{}", 60)?
         fail Fault { message: "the OAuth client belongs to another tailnet than TS_TAILNET_ID" }
     }
     let full = (text_at(node, "name") ?? "").lower()

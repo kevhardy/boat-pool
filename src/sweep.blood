@@ -35,8 +35,8 @@ priv fn sweep_job(mut job: Job, config: Config) -> str needs { Machine } fails {
     let action = ""
     if job.launched && !until.is_empty() && older_than(until, -600) {
         if activity(job)? is .Busy(_) {
-            check_time(boat(["limits", "--all"], 120)?, TTL)?
-            boat(["extend", need(job.sandbox, "sandbox")?, "--ttl", "$TTL"], 120)?
+            check_time(boat(job.backend, ["limits", "--all"], 120)?, TTL)?
+            boat(job.backend, ["extend", need(job.sandbox, "sandbox")?, "--ttl", "$TTL"], 120)?
             action = "extended"
         }
     }
@@ -57,7 +57,7 @@ priv fn sweep_job(mut job: Job, config: Config) -> str needs { Machine } fails {
     }
     // Boat reports "running" only while its own integrated agent works on a prompt.
     if owned(job, config)? == "running" { return action }
-    boat(["stop", need(job.sandbox, "sandbox")?], 300)?
+    boat(job.backend, ["stop", need(job.sandbox, "sandbox")?], 300)?
     job.phase = "pausing"
     job.save()?
     disconnect(mut job)?
@@ -107,8 +107,8 @@ pub fn sweep() -> Vec<Swept> needs { Machine } fails { Fault } {
     swept
 }
 
-priv fn template_info(id: str) -> std.json.Value needs { std.sys.Process } fails { Fault } {
-    let info = boat(["info", id.clone()], 120)?
+priv fn template_info(backend: str, id: str) -> std.json.Value needs { std.sys.Process } fails { Fault } {
+    let info = boat(backend, ["info", id.clone()], 120)?
     let box = info.get("sandbox") ?? .Null
     if text_at(box, "id") != .Some(id.clone()) { fail Fault { message: "boat info returned another sandbox" } }
     box
@@ -126,24 +126,24 @@ pub fn maintain() -> Maintained needs { Machine } fails { Fault } {
     let id = config.template.clone()
     let guard = pool_lock()?
     defer std.sys.Fs.close_quiet(move guard)
-    let box = template_info(id)?
+    let box = template_info(config.backend, id)?
     if text_at(box, "dataExpiredAt").is_some() { fail Fault { message: "the snapshot of the template has expired; rebuild it" } }
     if !stopped_and_saved(box) { fail Fault { message: "the template is not stopped with a verified snapshot" } }
     let .Some(stopped) = text_at(box, "stoppedAt") else { fail Fault { message: "Boat reports no stop time for the template" } }
     if !older_than(stopped, TEMPLATE_SECONDS) { return Maintained { template: id, result: "fresh" } }
-    check_time(boat(["limits", "--all"], 120)?, 3600)?
+    check_time(boat(config.backend, ["limits", "--all"], 120)?, 3600)?
     // The short lifetime also ends it when this process dies.
-    boat(["resume", id.clone(), "--ttl", "$TEMPLATE_TTL", "--no-wait"], 300)?
+    boat(config.backend, ["resume", id.clone(), "--ttl", "$TEMPLATE_TTL", "--no-wait"], 300)?
     let limit = deadline(120)
-    while !is_running(text_at(template_info(id)?, "state") ?? "") {
+    while !is_running(text_at(template_info(config.backend, id)?, "state") ?? "") {
         if std.sys.Clock.now() > limit { fail Fault { message: "the template did not resume; it stops by itself" } }
         sleep_ms(1000)
     }
-    let checked: Result<std.json.Value, Fault> = try worker(id, "template_check", "{}", 60)
-    boat(["stop", id.clone()], 300)?
+    let checked: Result<std.json.Value, Fault> = try worker(config.backend, id, "template_check", "{}", 60)
+    boat(config.backend, ["stop", id.clone()], 300)?
     limit = deadline(300)
     while true {
-        let now = template_info(id)?
+        let now = template_info(config.backend, id)?
         if stopped_and_saved(now) && text_at(now, "stoppedAt") != .Some(stopped.clone()) { break }
         if std.sys.Clock.now() > limit { fail Fault { message: "the stop of the template is not confirmed" } }
         sleep_ms(1000)

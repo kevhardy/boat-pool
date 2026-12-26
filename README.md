@@ -11,6 +11,8 @@ boat-pool start Thimorrow/boat-pool "$(git rev-parse HEAD)" codex claudeAgent
 
 Both workers fetch the same commit from GitHub. `start` launches T3 Code on each worker and links it to your machine. **Choose the agent and send the prompt in T3 Code.** Each fork uses Boat time immediately.
 
+No Boat account? boat-pool can also run its workers as [virtual machines on your own Proxmox host](docs/proxmox.md), or on anything else you write a [backend](docs/backends.md) for.
+
 Already using Boat? Give your coding agent [AGENTS.md](AGENTS.md) and ask it to try one scratch worker, show you the patch and close the worker.
 
 ## Install
@@ -101,6 +103,7 @@ Boat keeps stopped sandboxes for 14 days. The service checks the template every 
 `boat-pool init` writes `~/.config/boat-pool/config.json`. Change settings with `init --force`. It preserves the pool ID and repository overrides, but resets omitted options.
 
 - `--access` sets permissions for new T3 links. Choose `read-only`, `approval-required` (default), `auto-accept-edits`, `auto` or `full-access`.
+- `--backend PROGRAM` chooses what creates the sandboxes. The default is `boat`. `boat-pool-proxmox` uses [Proxmox](docs/proxmox.md). Open jobs keep the backend that they started with.
 - `--tailscale FILE` switches new workers from local port forwarding to [Tailscale](docs/tailscale.md). Use an absolute path to the private credentials file. Keep it configured to reconnect those jobs.
 
 To give a repository its own Boat environment, merge this into `config.json`.
@@ -126,6 +129,6 @@ From a source checkout with [Blood 0.0.23](https://github.com/anomalyco/blood/re
 BOAT_POOL_BIN="$PWD/dist/boat-pool" python3 -m unittest discover -s tests
 ```
 
-The tests use temporary Git repositories and local stand-ins for Boat, T3 and Tailscale. An end-to-end macOS run on 2026-12-25 covered startup over Tailscale, a Codex task, automatic pause, resume, collection and close. Linux builds have passed the offline suite only.
+The tests use temporary Git repositories and local stand-ins for Boat, Proxmox, T3 and Tailscale. The Proxmox backend has passed the offline suite only. An end-to-end macOS run on 2026-12-25 covered startup over Tailscale, a Codex task, automatic pause, resume, collection and close. Linux builds have passed the offline suite only.
 
 [MIT](LICENSE). Independent project. No affiliation with Boat, T3 Code or Tailscale.
