@@ -14,6 +14,8 @@ pub struct Config {
     pub template: str
     pub environment: str
     pub pool: str
+    /// The program that creates and reaches sandboxes, as described in docs/backends.md.
+    pub backend: str = "boat"
     /// What agents on this machine may do on a worker, as in `t3 environment link --access`.
     pub access: str = "approval-required"
     /// Path of a private file with Tailscale OAuth credentials. Without it, workers use a port forward.
@@ -30,6 +32,8 @@ pub const ACCESS: str = "read-only, approval-required, auto-accept-edits, auto, 
 @derive(std.Json)
 pub struct Job {
     pub job: str
+    /// Kept per job, so that `init --force` cannot send its commands to another backend.
+    pub backend: str = "boat"
     pub pool: str
     pub provider: str
     pub repo: str
@@ -171,17 +175,20 @@ pub fn read_private(path: str) -> str needs { std.sys.Fs } fails { Fault } {
     std.sys.Fs.read_text(path) catch { _ => fail Fault { message: "cannot read $path" } }
 }
 
-pub fn init_config(template: str, environment: str, access: str, tailscale: Option<str>, force: bool) -> Config
+pub fn init_config(backend: str, template: str, environment: str, access: str, tailscale: Option<str>, force: bool) -> Config
     needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { Fault } {
     if !is_name(template, "._-") || template == "self" || template == "current" {
         fail Fault { message: "template must be an explicit sandbox ID" }
+    }
+    if !is_name(backend, "._-") && !backend.starts_with("/") {
+        fail Fault { message: "backend must be a program name or an absolute path" }
     }
     if !is_name(environment, "._-") { fail Fault { message: "invalid environment name" } }
     if !ACCESS.split(", ").contains(access.clone()) { fail Fault { message: "access must be one of: $ACCESS" } }
     let dir = config_dir()?
     private_dir(dir)?
     let path = "$dir/config.json"
-    let config = Config { template: template.clone(), environment: environment.clone(), pool: "",
+    let config = Config { backend: backend.clone(), template: template.clone(), environment: environment.clone(), pool: "",
         access: access.clone(), tailscale: tailscale.clone(), environments: [] }
     if exists(path)? {
         let old = read_json<Config>(path)?

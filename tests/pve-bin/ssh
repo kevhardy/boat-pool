@@ -1,0 +1,26 @@
+#!/usr/bin/env python3
+"""Offline stand-in for ssh to a fake Proxmox VM. The last part of its address is the VM ID."""
+import http.server, json, os, socket, subprocess, sys, urllib.request
+from pathlib import Path
+
+socket.getfqdn = lambda *_: "localhost"
+root = Path(os.environ["FAKE_ROOT"])
+args = sys.argv[1:]
+at = next(i for i, a in enumerate(args) if a.startswith("agent@"))
+vm = root / args[at].rsplit(".", 1)[1]
+box = json.loads((vm / "vm.json").read_text())
+if box["status"] != "running": sys.exit(255)
+port = str(box["port"])
+if "-L" in args:
+    _, local, _, remote = args[args.index("-L") + 1].split(":")
+    assert remote == "3773"
+    class Proxy(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            try: data = urllib.request.urlopen(f"http://127.0.0.1:{port}{self.path}").read()
+            except OSError: return self.send_error(502)
+            self.send_response(200); self.end_headers(); self.wfile.write(data)
+        def log_message(self, *a): pass
+    http.server.ThreadingHTTPServer(("127.0.0.1", int(local)), Proxy).serve_forever()
+command = " ".join(args[at + 1:]).replace("--port 3773", "--port " + port).replace('"port":3773', '"port":' + port)
+env = {**os.environ, "HOME": str(vm), "FAKE_ENV_ID": f"env-{vm.name}"}
+sys.exit(subprocess.run(["sh", "-c", command], env=env).returncode)

@@ -4,9 +4,10 @@ namespace boat_pool
 priv const USAGE: str = """
 usage: boat-pool COMMAND
 
-Manage isolated T3 Code workers on Boat. Results are JSON.
+Manage isolated T3 Code workers on Boat or another backend. Results are JSON.
 
-  init --template BOX --environment NAME [--access LEVEL] [--tailscale FILE] [--force]
+  init --template BOX --environment NAME [--access LEVEL] [--tailscale FILE]
+       [--backend PROGRAM] [--force]
                                  write the private user configuration
   start OWNER/REPO SHA PROVIDER...
   start @scratch - PROVIDER...   start one isolated worker per provider
@@ -31,7 +32,7 @@ priv struct SweepReport { swept: Vec<Swept> }
 
 @derive(std.Json)
 priv struct InitReport {
-    config: str, template: str, environment: str, pool: str, access: str, tailscale: Option<str>,
+    config: str, backend: str, template: str, environment: str, pool: str, access: str, tailscale: Option<str>,
 }
 
 priv struct Report { json: str, ok: bool = true }
@@ -40,6 +41,7 @@ priv struct Usage { message: str }
 
 priv fn init(args: Vec<str>) -> str
     needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { Fault, Usage } {
+    let backend = "boat"
     let template = ""
     let environment = ""
     let access = "approval-required"
@@ -51,9 +53,10 @@ priv fn init(args: Vec<str>) -> str
         if name == "--force" {
             force = true
             i += 1
-        } else if "--template --environment --access --tailscale".split(" ").contains(name) && i + 1 < args.len() {
+        } else if "--backend --template --environment --access --tailscale".split(" ").contains(name) && i + 1 < args.len() {
             let value = args[i + 1].clone()
-            if name == "--template" { template = value }
+            if name == "--backend" { backend = value }
+            else if name == "--template" { template = value }
             else if name == "--environment" { environment = value }
             else if name == "--access" { access = value }
             else { tailscale = value }
@@ -66,10 +69,10 @@ priv fn init(args: Vec<str>) -> str
         fail Usage { message: "init needs --template and --environment" }
     }
     if !tailscale.is_empty() && !tailscale.starts_with("/") { fail Usage { message: "--tailscale needs an absolute path" } }
-    let config = init_config(template, environment, access, if tailscale.is_empty() { .None } else { .Some(tailscale) }, force)?
+    let config = init_config(backend, template, environment, access, if tailscale.is_empty() { .None } else { .Some(tailscale) }, force)?
     let dir = config_dir()?
     std.json.encode(InitReport {
-        config: "$dir/config.json", template: config.template.clone(), environment: config.environment.clone(),
+        config: "$dir/config.json", backend: config.backend.clone(), template: config.template.clone(), environment: config.environment.clone(),
         pool: config.pool.clone(), access: config.access.clone(), tailscale: config.tailscale.clone(),
     })
 }

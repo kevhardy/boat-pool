@@ -1,0 +1,304 @@
+#!/usr/bin/env python3
+"""boat-pool backend for Proxmox VE. The commands are described in docs/backends.md."""
+
+import argparse
+import datetime
+import hashlib
+import http.client
+import json
+import os
+import re
+import shlex
+import ssl
+import subprocess
+import sys
+import time
+from pathlib import Path
+from urllib.parse import quote, urlencode, urlsplit
+
+
+class Failure(Exception):
+    def __init__(self, message, status=None):
+        super().__init__(message)
+        self.status = status
+
+
+def base(variable, fallback):
+    value = os.environ.get(variable, "")
+    return Path(value if value.startswith("/") else Path.home() / fallback) / "boat-pool"
+
+
+def load_settings():
+    path = base("XDG_CONFIG_HOME", ".config") / "proxmox.json"
+    if not path.is_file() or path.stat().st_mode & 0o077:
+        raise Failure(f"{path} must be a file with mode 0600; see docs/proxmox.md")
+    settings = json.loads(path.read_text())
+    missing = [k for k in ("url", "node", "token", "pool", "user") if not settings.get(k)]
+    if missing:
+        raise Failure(f"{path} needs: {', '.join(missing)}")
+    return settings
+
+
+class Proxmox:
+    def __init__(self, settings):
+        self.settings = settings
+        self.node = f"/nodes/{settings['node']}"
+
+    def connect(self):
+        url = urlsplit(self.settings["url"])
+        if url.scheme == "http":
+            return http.client.HTTPConnection(url.netloc, timeout=60)
+        fingerprint = self.settings.get("fingerprint", "").replace(":", "").lower()
+        context = ssl._create_unverified_context() if fingerprint else ssl.create_default_context()
+        connection = http.client.HTTPSConnection(url.netloc, timeout=60, context=context)
+        connection.connect()
+        if fingerprint and hashlib.sha256(connection.sock.getpeercert(True)).hexdigest() != fingerprint:
+            connection.close()
+            raise Failure("the Proxmox certificate does not match the fingerprint in proxmox.json")
+        return connection
+
+    def call(self, method, path, **params):
+        data = urlencode(params)
+        headers = {"Authorization": f"PVEAPIToken={self.settings['token']}"}
+        target = "/api2/json" + path
+        body = None
+        if method in ("GET", "DELETE"):
+            target += f"?{data}" if data else ""
+        else:
+            body = data
+            headers["Content-Type"] = "application/x-www-form-urlencoded"
+        connection = self.connect()
+        try:
+            connection.request(method, target, body, headers)
+            response = connection.getresponse()
+            text = response.read().decode(errors="replace")
+        finally:
+            connection.close()
+        if response.status >= 400:
+            raise Failure(f"Proxmox {method} {path}: {response.reason} {text[:300]}".strip())
+        return json.loads(text)["data"]
+
+    def task(self, method, path, **params):
+        """Runs a call that starts a Proxmox task, and waits for its end."""
+        task = self.call(method, path, **params)
+        while True:
+            now = self.call("GET", f"{self.node}/tasks/{quote(task, safe='')}/status")
+            if now["status"] == "stopped":
+                break
+            time.sleep(0.5)
+        result = now.get("exitstatus", "")
+        if result != "OK" and not result.startswith("WARNINGS"):
+            raise Failure(f"Proxmox {method} {path}: {result}")
+
+    def vm(self, vmid):
+        return f"{self.node}/qemu/{vmid}"
+
+    def members(self):
+        pools = self.call("GET", "/pools", poolid=self.settings["pool"], type="qemu")
+        return {str(m["vmid"]): m for m in pools[0]["members"] if m["type"] == "qemu"}
+
+    def config(self, vmid):
+        return self.call("GET", f"{self.vm(vmid)}/config")
+
+    def address(self, vmid, config):
+        """The IPv4 address of the first network card, or None while the VM boots."""
+        card = re.search(r"([0-9A-F]{2}(:[0-9A-F]{2}){5})", config.get("net0", ""), re.I)
+        try:
+            found = self.call("GET", f"{self.vm(vmid)}/agent/network-get-interfaces")["result"]
+        except Failure:
+            return None
+        for interface in found:
+            if card and interface.get("hardware-address", "").lower() == card[1].lower():
+                for address in interface.get("ip-addresses", []):
+                    if address["ip-address-type"] == "ipv4" and not address["ip-address"].startswith("169.254."):
+                        return address["ip-address"]
+        return None
+
+
+def known_hosts(vmid):
+    path = base("XDG_STATE_HOME", ".local/state") / "proxmox-hosts" / vmid
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    return path
+
+
+def ssh(proxmox, vmid, *options, address=None):
+    address = address or proxmox.address(vmid, proxmox.config(vmid))
+    if not address:
+        raise Failure(f"VM {vmid} has no address yet; is its guest agent running?", 409)
+    return ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15",
+            "-o", "StrictHostKeyChecking=accept-new", "-o", f'UserKnownHostsFile="{known_hosts(vmid)}"',
+            "-o", f"HostKeyAlias=boat-pool-{vmid}", *proxmox.settings.get("ssh_options", []), *options,
+            f"{proxmox.settings['user']}@{address}"]
+
+
+def labels_of(config):
+    try:
+        labels = json.loads(config.get("description", ""))
+    except ValueError:
+        return {}
+    return labels if isinstance(labels, dict) else {}
+
+
+def state(proxmox, vmid, member, config):
+    if member["status"] != "running":
+        return "stopped"
+    address = proxmox.address(vmid, config)
+    if not address:
+        return "starting"
+    answer = subprocess.run([*ssh(proxmox, vmid, address=address), "true"], stdin=subprocess.DEVNULL, capture_output=True)
+    return "ready" if answer.returncode == 0 else "starting"
+
+
+def env(proxmox, args):
+    return {"environments": [
+        {"name": name, "selectedRepositories": [], "effective": {"passSecrets": False, "passSandboxCredentials": False}}
+        for name in proxmox.settings.get("environments", {})]}
+
+
+def limits(proxmox, args):
+    return {"canStart": True, "subscriptionRemainingSeconds": 10 ** 9}
+
+
+def list_(proxmox, args):
+    wanted = dict(label.split("=", 1) for label in args.label)
+    found = []
+    for vmid, member in proxmox.members().items():
+        labels = labels_of(proxmox.config(vmid))
+        if wanted.items() <= labels.items():
+            found.append({"id": vmid, "state": "ready" if member["status"] == "running" else "stopped", "labels": labels})
+    return {"sandboxes": found}
+
+
+def info(proxmox, args):
+    member = proxmox.members().get(args.id)
+    if member:
+        config = proxmox.config(args.id)
+        return {"sandbox": {"id": args.id, "state": state(proxmox, args.id, member, config), "labels": labels_of(config)}}
+    try:
+        template = proxmox.config(args.id).get("template") == 1
+    except Failure:
+        template = False
+    if not template:
+        raise Failure(f"VM {args.id} is not in the Proxmox pool {proxmox.settings['pool']}", 404)
+    # A Proxmox template never expires, so it always counts as just saved.
+    now = datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+    return {"sandbox": {"id": args.id, "state": "stopped", "labels": {}, "stoppedAt": now, "snapshotVerifiedAt": now,
+                        "stop": {"status": "completed"}}}
+
+
+def fork(proxmox, args):
+    labels = dict(label.split("=", 1) for label in args.label)
+    size = proxmox.settings.get("environments", {}).get(args.environment)
+    if size is None:
+        raise Failure(f"proxmox.json has no environment {args.environment}")
+    vmid = str(proxmox.call("GET", "/cluster/nextid"))
+    known_hosts(vmid).unlink(missing_ok=True)
+    proxmox.task("POST", f"{proxmox.vm(args.id)}/clone", newid=vmid, name=labels.get("job", f"boat-pool-{vmid}"),
+                 pool=proxmox.settings["pool"], description=json.dumps(labels))
+    if size:
+        proxmox.call("PUT", f"{proxmox.vm(vmid)}/config", **size)
+    proxmox.task("POST", f"{proxmox.vm(vmid)}/status/start")
+    return {"id": vmid}
+
+
+def resume(proxmox, args):
+    proxmox.task("POST", f"{proxmox.vm(args.id)}/status/start")
+    return {"ok": True}
+
+
+def stop(proxmox, args):
+    proxmox.task("POST", f"{proxmox.vm(args.id)}/status/shutdown", timeout=90, forceStop=1)
+    return {"ok": True}
+
+
+def extend(proxmox, args):
+    return {"ok": True}
+
+
+def delete(proxmox, args):
+    member = proxmox.members().get(args.id)
+    if not member:
+        raise Failure(f"VM {args.id} is not in the Proxmox pool {proxmox.settings['pool']}", 404)
+    if member["status"] == "running":
+        proxmox.task("POST", f"{proxmox.vm(args.id)}/status/stop")
+    proxmox.task("DELETE", proxmox.vm(args.id), purge=1)
+    known_hosts(args.id).unlink(missing_ok=True)
+    return {"ok": True}
+
+
+def exec_(proxmox, args):
+    # A login shell finds agents that are installed in ~/.local/bin.
+    command = f"bash -lc {shlex.quote(args.command)}"
+    if args.detach:
+        command = f"setsid {command} >/dev/null 2>&1 </dev/null &"
+    else:
+        command = f"timeout {args.timeout} {command}"
+    done = subprocess.run([*ssh(proxmox, args.id), command], stdin=subprocess.DEVNULL, capture_output=True, text=True)
+    if done.returncode == 255:
+        raise Failure(f"cannot reach VM {args.id} with ssh: {done.stderr.strip()[-300:]}", 409)
+    return {"exitCode": done.returncode, "stdout": done.stdout, "stderr": done.stderr,
+            "timedOut": not args.detach and done.returncode == 124}
+
+
+def files(proxmox, args):
+    with open(args.local, "rb") as source:
+        done = subprocess.run([*ssh(proxmox, args.id), f"umask 077; cat > {shlex.quote(args.remote)}"], stdin=source,
+                              capture_output=True, text=True)
+    if done.returncode:
+        raise Failure(f"cannot copy a file to VM {args.id}: {done.stderr.strip()[-300:]}")
+    return {"ok": True}
+
+
+def forward(proxmox, args):
+    mapping = f"{args.bind}:{args.local}:127.0.0.1:{args.remote}"
+    # ssh stays a child: boat-pool finds the tunnel by the command line of this process.
+    raise SystemExit(subprocess.run(
+        ssh(proxmox, args.id, "-N", "-o", "ExitOnForwardFailure=yes", "-L", mapping), stdin=subprocess.DEVNULL).returncode)
+
+
+def parser():
+    top = argparse.ArgumentParser(description=__doc__)
+    top.add_argument("--json", action="store_true")
+    top.add_argument("--no-update", action="store_true")
+    commands = top.add_subparsers(dest="name", required=True)
+
+    def command(name, run, *positional, options=(), flags=()):
+        sub = commands.add_parser(name)
+        sub.set_defaults(run=run)
+        for argument in positional:
+            sub.add_argument(argument)
+        for option in options:
+            sub.add_argument(option)
+        for flag in flags:
+            sub.add_argument(flag, action="store_true")
+        return sub
+
+    command("env", env, "action")
+    command("limits", limits, flags=["--all"])
+    command("list", list_).add_argument("--label", action="append", default=[])
+    command("info", info, "id")
+    command("fork", fork, "id", options=["--environment", "--ttl"], flags=["--no-monitoring"]).add_argument(
+        "--label", action="append", default=[])
+    command("resume", resume, "id", options=["--ttl"], flags=["--no-wait"])
+    command("extend", extend, "id", options=["--ttl"])
+    command("stop", stop, "id")
+    command("delete", delete, "id", flags=["--yes"])
+    command("exec", exec_, "id", "command", flags=["--detach"]).add_argument("--timeout", type=int, default=600)
+    command("files", files, "action", "id", "local", "remote")
+    command("forward", forward, "id", options=["--bind", "--local", "--remote"])
+    return top
+
+
+def main():
+    args = parser().parse_args()
+    try:
+        result = args.run(Proxmox(load_settings()), args)
+    except (Failure, OSError, ValueError, KeyError, http.client.HTTPException) as error:
+        print(json.dumps({"event": "error", "error": str(error), "status": getattr(error, "status", None)}))
+        return 1
+    print(json.dumps(result))
+    return result.get("exitCode", 0)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
